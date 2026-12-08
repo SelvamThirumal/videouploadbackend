@@ -7,8 +7,8 @@ import { isSupportedVideoFile } from '../utils/parseVideoFilename.js';
 
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
-    // Generate or read batchId
-    const batchId = req.batchId || req.body.batchId || req.headers['x-batch-id'] || crypto.randomUUID();
+    // Generate or read batchId (prefer header so it is always available before body fields)
+    const batchId = req.batchId || req.headers['x-batch-id'] || req.body?.batchId || crypto.randomUUID();
     req.batchId = batchId;
 
     const uploadDir = path.join(config.tempDir, batchId, 'uploads');
@@ -23,6 +23,23 @@ const storage = multer.diskStorage({
     const safeHash = crypto.randomBytes(8).toString('hex');
     const safeName = `${Date.now()}_${safeHash}${ext}`;
     cb(null, safeName);
+  }
+});
+
+const chunkStorage = multer.diskStorage({
+  destination: (req, file, cb) => {
+    const batchId = req.batchId || req.headers['x-batch-id'] || req.body?.batchId || crypto.randomUUID();
+    req.batchId = batchId;
+
+    const chunkDir = path.join(config.tempDir, batchId, 'chunks');
+    if (!fs.existsSync(chunkDir)) {
+      fs.mkdirSync(chunkDir, { recursive: true });
+    }
+    cb(null, chunkDir);
+  },
+  filename: (req, file, cb) => {
+    const safeHash = crypto.randomBytes(8).toString('hex');
+    cb(null, `chunk_${Date.now()}_${safeHash}.part`);
   }
 });
 
@@ -43,5 +60,13 @@ export const upload = multer({
   limits: {
     fileSize: maxBytes,
     files: config.maxFilesPerBatch || 10000
+  }
+});
+
+export const chunkUpload = multer({
+  storage: chunkStorage,
+  limits: {
+    fileSize: 50 * 1024 * 1024, // 50 MB max per individual chunk
+    files: 1
   }
 });

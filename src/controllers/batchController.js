@@ -5,7 +5,7 @@ import archiver from 'archiver';
 import { Batch } from '../models/Batch.js';
 import { VideoFile } from '../models/VideoFile.js';
 import { MergeJob } from '../models/MergeJob.js';
-import { parseVideoFilename, groupVideoFiles } from '../utils/parseVideoFilename.js';
+import { parseVideoFilename, groupVideoFiles, isSupportedVideoFile } from '../utils/parseVideoFilename.js';
 import { probeVideo } from '../services/ffmpegService.js';
 import { mergeQueueService } from '../services/mergeQueueService.js';
 import { cleanupService } from '../services/cleanupService.js';
@@ -22,7 +22,7 @@ export async function uploadBatch(req, res) {
       return res.status(400).json({ error: 'No video files were uploaded.' });
     }
 
-    const batchId = req.batchId || req.body.batchId || crypto.randomUUID();
+    const batchId = req.batchId || req.headers['x-batch-id'] || req.body.batchId || crypto.randomUUID();
     const token = crypto.randomBytes(16).toString('hex');
 
     // Parse relative paths if provided as JSON string in req.body.relativePaths
@@ -152,6 +152,152 @@ export async function uploadBatch(req, res) {
   } catch (error) {
     console.error('[Upload Error]', error);
     return res.status(500).json({ error: error.message || 'File upload failed.' });
+  }
+}
+
+/**
+ * POST /api/batches/chunk
+ * Receives large video files in small chunks to prevent Render/proxy ERR_CONNECTION_RESET.
+ */
+export async function uploadBatchChunk(req, res) {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'No video chunk uploaded.' });
+    }
+
+    const batchId = req.batchId || req.headers['x-batch-id'] || req.body.batchId || crypto.randomUUID();
+    const originalName = String(req.body.originalName || 'video.mp4');
+    const relativePath = String(req.body.relativePath || originalName);
+    const fileIdKey = String(req.body.fileIdKey || originalName).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const chunkIndex = parseInt(req.body.chunkIndex, 10) || 0;
+    const totalChunks = parseInt(req.body.totalChunks, 10) || 1;
+
+    if (!isSupportedVideoFile(originalName)) {
+      try { await fs.promises.unlink(req.file.path); } catch (_) {}
+      return res.status(400).json({ error: `Unsupported file type for "${originalName}".` });
+    }
+
+    const chunkDir = path.join(config.tempDir, batchId, 'chunks');
+    const partPath = path.join(chunkDir, `${fileIdKey}.part_${chunkIndex}`);
+    await fs.promises.rename(req.file.path, partPath);
+
+    let batch = await Batch.findOne({ batchId });
+    if (!batch) {
+      batch = new Batch({
+        batchId,
+        token: crypto.randomBytes(16).toString('hex'),
+        status: 'uploading',
+        totalFiles: 0,
+        totalSize: 0
+      });
+      await batch.save();
+    }
+
+    // If not the last chunk yet, acknowledge receipt immediately
+    if (chunkIndex < totalChunks - 1) {
+      return res.status(200).json({
+        batchId,
+        chunkIndex,
+        totalChunks,
+        assembled: false
+      });
+    }
+
+    // Assemble all chunks sequentially into final uploads file
+    const uploadDir = path.join(config.tempDir, batchId, 'uploads');
+    await fs.promises.mkdir(uploadDir, { recursive: true });
+    const ext = path.extname(originalName).toLowerCase();
+    const finalFileName = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}${ext}`;
+    const finalPath = path.join(uploadDir, finalFileName);
+
+    const writeStream = fs.createWriteStream(finalPath);
+    await new Promise((resolve, reject) => {
+      writeStream.on('error', reject);
+      writeStream.on('finish', resolve);
+      (async () => {
+        try {
+          for (let i = 0; i < totalChunks; i++) {
+            const p = path.join(chunkDir, `${fileIdKey}.part_${i}`);
+            await new Promise((resPipe, rejPipe) => {
+              const rs = fs.createReadStream(p);
+              rs.on('error', rejPipe);
+              rs.on('end', resPipe);
+              rs.pipe(writeStream, { end: false });
+            });
+            try { await fs.promises.unlink(p); } catch (_) {}
+          }
+          writeStream.end();
+        } catch (err) {
+          writeStream.destroy(err);
+        }
+      })();
+    });
+
+    const stat = await fs.promises.stat(finalPath);
+    const parsed = parseVideoFilename(originalName);
+
+    await VideoFile.create({
+      batchId,
+      originalName,
+      relativePath,
+      seriesId: parsed.seriesId,
+      partNumber: parsed.partNumber,
+      filePath: finalPath,
+      fileSize: stat.size,
+      status: 'uploaded',
+      duration: 0,
+      videoCodec: 'unknown',
+      audioCodec: 'none',
+      width: 0,
+      height: 0,
+      fps: 30
+    });
+
+    batch.totalFiles = await VideoFile.countDocuments({ batchId });
+    const allFiles = await VideoFile.find({ batchId }).lean();
+    batch.totalSize = allFiles.reduce((acc, f) => acc + (f.fileSize || 0), 0);
+    batch.status = 'ready';
+    batch.uploadCompletedAt = new Date();
+    await batch.save();
+
+    const grouped = groupVideoFiles(allFiles);
+
+    setImmediate(async () => {
+      try {
+        const probed = await probeVideo(finalPath);
+        if (probed && probed.duration > 0) {
+          await VideoFile.updateOne(
+            { batchId, filePath: finalPath },
+            {
+              $set: {
+                duration: probed.duration,
+                videoCodec: probed.videoCodec,
+                audioCodec: probed.audioCodec,
+                width: probed.width,
+                height: probed.height,
+                fps: probed.fps,
+                status: 'analyzed'
+              }
+            }
+          );
+        }
+      } catch (_) {}
+    });
+
+    return res.status(201).json({
+      batchId: batch.batchId,
+      token: batch.token,
+      status: batch.status,
+      totalFiles: batch.totalFiles,
+      totalSize: batch.totalSize,
+      groups: grouped.groups,
+      unrecognized: grouped.unrecognized,
+      summary: grouped.summary,
+      assembled: true
+    });
+  } catch (error) {
+    console.error('[Chunk Upload Error]', error);
+    return res.status(500).json({ error: error.message || 'Chunk upload failed.' });
   }
 }
 

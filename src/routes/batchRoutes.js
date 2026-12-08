@@ -1,7 +1,8 @@
 import express from 'express';
-import { upload } from '../middleware/uploadMiddleware.js';
+import { upload, chunkUpload } from '../middleware/uploadMiddleware.js';
 import {
   uploadBatch,
+  uploadBatchChunk,
   getBatch,
   getBatchFiles,
   getBatchGroups,
@@ -18,6 +19,9 @@ const router = express.Router();
 
 // Bulk & folder upload
 router.post('/', upload.array('videos'), uploadBatch);
+
+// Chunked large-file upload (prevents proxy timeouts / ERR_CONNECTION_RESET on Render)
+router.post('/chunk', chunkUpload.single('chunk'), uploadBatchChunk);
 
 // Batch details and status
 router.get('/:batchId', getBatch);
