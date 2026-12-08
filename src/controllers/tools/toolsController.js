@@ -8,42 +8,11 @@ import { convertPdfToWord, bundlePdfsToZip } from '../../services/tools/pdfToolS
 import { convertWordToExcel } from '../../services/tools/documentToolService.js';
 import { extractZipSafe } from '../../services/tools/zipToolService.js';
 import { extractVideoImages } from '../../services/tools/videoImageToolService.js';
-
-// Memory map of generated files for secure token-based download
-// Map: downloadToken -> { filePath, fileName, mimeType, createdAt }
-const downloadRegistry = new Map();
-
-// Helper to schedule 10-minute cleanup for generated tool assets
-function scheduleDirectoryCleanup(dirPath, delayMinutes = 10) {
-  setTimeout(async () => {
-    try {
-      if (fs.existsSync(dirPath)) {
-        await fs.promises.rm(dirPath, { recursive: true, force: true });
-      }
-    } catch (_) {}
-  }, delayMinutes * 60 * 1000);
-}
-
-function registerDownload(filePath, customFileName = null) {
-  const token = crypto.randomUUID();
-  const fileName = customFileName || path.basename(filePath);
-  downloadRegistry.set(token, {
-    filePath,
-    fileName,
-    createdAt: Date.now()
-  });
-
-  // Auto remove registry entry after 15 minutes
-  setTimeout(() => {
-    downloadRegistry.delete(token);
-  }, 15 * 60 * 1000);
-
-  return {
-    token,
-    fileName,
-    downloadUrl: `/api/tools/download/${token}/${encodeURIComponent(fileName)}`
-  };
-}
+import {
+  scheduleDirectoryCleanup,
+  registerDownload,
+  getDownloadRecord
+} from '../../services/tools/tempDownloadService.js';
 
 /**
  * 1. Image Size Reducer
@@ -426,7 +395,7 @@ export async function handleVideoToImage(req, res) {
 export async function handleToolDownload(req, res) {
   try {
     const { token, fileName } = req.params;
-    const record = downloadRegistry.get(token);
+    const record = getDownloadRecord(token);
 
     if (!record || !fs.existsSync(record.filePath)) {
       return res.status(404).json({ error: 'Requested file has expired or was not found. Please re-process your file.' });

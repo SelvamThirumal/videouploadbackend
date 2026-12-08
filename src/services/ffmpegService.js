@@ -43,6 +43,27 @@ function execAsync(cmd, args, options = {}) {
 }
 
 /**
+ * Parses a rational frame rate string (e.g. '30000/1001', '60/1') into numeric FPS.
+ */
+function parseStreamFps(videoStream) {
+  const candidates = [videoStream?.avg_frame_rate, videoStream?.r_frame_rate].filter(Boolean);
+  for (const raw of candidates) {
+    if (raw === '0/0') continue;
+    const parts = raw.split('/');
+    let val = 0;
+    if (parts.length === 2 && Number(parts[1]) > 0) {
+      val = Number(parts[0]) / Number(parts[1]);
+    } else {
+      val = Number(raw) || 0;
+    }
+    if (Number.isFinite(val) && val > 0 && val <= 240) {
+      return { fps: Math.round(val * 1000) / 1000, fpsRational: raw };
+    }
+  }
+  return { fps: 0, fpsRational: '' };
+}
+
+/**
  * Inspects a video file using ffprobe.
  * @param {string} filePath 
  * @returns {Promise<{
@@ -50,22 +71,44 @@ function execAsync(cmd, args, options = {}) {
  *   width: number,
  *   height: number,
  *   videoCodec: string,
+ *   videoProfile: string,
+ *   videoTimeBase: string,
+ *   sar: string,
+ *   fpsRational: string,
  *   audioCodec: string,
  *   audioSampleRate: number,
  *   audioChannels: number,
+ *   audioChannelLayout: string,
+ *   audioTimeBase: string,
  *   fps: number,
  *   pixFmt: string,
  *   hasAudio: boolean,
- *   fileSize: number
+ *   fileSize: number,
+ *   isValid: boolean,
+ *   probeError?: string
  * }>}
  */
+/**
+ * Extracts normalized rotation angle (0, 90, 180, 270) from FFprobe stream tags or side data.
+ */
+function parseStreamRotation(videoStream) {
+  let rawRotate = videoStream?.tags?.rotate;
+  if (rawRotate === undefined && Array.isArray(videoStream?.side_data_list)) {
+    const dm = videoStream.side_data_list.find((sd) => sd && sd.rotation !== undefined);
+    if (dm) rawRotate = dm.rotation;
+  }
+  const num = Math.round(Number(rawRotate) || 0);
+  if (!Number.isFinite(num)) return 0;
+  return ((num % 360) + 360) % 360;
+}
+
 export async function probeVideo(filePath) {
   const stat = await fs.promises.stat(filePath);
   const args = [
     '-v', 'error',
     '-analyzeduration', '1000000',
     '-probesize', '1000000',
-    '-show_entries', 'stream=codec_name,codec_type,width,height,r_frame_rate,pix_fmt,sample_rate,channels',
+    '-show_entries', 'stream=codec_name,codec_type,width,height,r_frame_rate,avg_frame_rate,pix_fmt,sample_rate,channels,channel_layout,time_base,sample_aspect_ratio,profile:stream_tags=rotate:stream_side_data=rotation',
     '-show_entries', 'format=duration,size',
     '-of', 'json',
     filePath
@@ -81,32 +124,41 @@ export async function probeVideo(filePath) {
     const videoStream = streams.find(s => s.codec_type === 'video');
     const audioStream = streams.find(s => s.codec_type === 'audio');
 
-    let fps = 0;
-    if (videoStream?.r_frame_rate) {
-      const parts = videoStream.r_frame_rate.split('/');
-      if (parts.length === 2 && Number(parts[1]) > 0) {
-        fps = Math.round(Number(parts[0]) / Number(parts[1]));
-      } else {
-        fps = Number(videoStream.r_frame_rate) || 0;
-      }
-    }
-
+    const { fps, fpsRational } = parseStreamFps(videoStream);
     const duration = parseFloat(format.duration || '0') || 0;
     const audioSampleRate = parseInt(audioStream?.sample_rate || '0', 10) || 0;
     const audioChannels = parseInt(audioStream?.channels || '0', 10) || 0;
+    const rawWidth = videoStream?.width || 0;
+    const rawHeight = videoStream?.height || 0;
+    const rotation = parseStreamRotation(videoStream);
+    const isSwappedOrientation = rotation === 90 || rotation === 270;
+    const width = isSwappedOrientation ? rawHeight : rawWidth;
+    const height = isSwappedOrientation ? rawWidth : rawHeight;
+    const videoCodec = videoStream?.codec_name || 'unknown';
+    const isValid = Boolean(videoStream && videoCodec !== 'unknown' && width > 0 && height > 0 && duration > 0 && stat.size > 0);
 
     return {
       duration,
-      width: videoStream?.width || 0,
-      height: videoStream?.height || 0,
-      videoCodec: videoStream?.codec_name || 'unknown',
+      width,
+      height,
+      rawWidth,
+      rawHeight,
+      rotation,
+      videoCodec,
+      videoProfile: videoStream?.profile || '',
+      videoTimeBase: videoStream?.time_base || '',
+      sar: videoStream?.sample_aspect_ratio || '1:1',
+      fpsRational,
       audioCodec: audioStream?.codec_name || 'none',
       audioSampleRate,
       audioChannels,
+      audioChannelLayout: audioStream?.channel_layout || (audioChannels === 1 ? 'mono' : audioChannels === 2 ? 'stereo' : ''),
+      audioTimeBase: audioStream?.time_base || '',
       fps: fps || 30,
       pixFmt: videoStream?.pix_fmt || 'yuv420p',
       hasAudio: !!audioStream,
-      fileSize: stat.size
+      fileSize: stat.size,
+      isValid
     };
   } catch (err) {
     console.warn(`[FFprobe Warning] Could not probe ${filePath}: ${err.message}`);
@@ -114,14 +166,25 @@ export async function probeVideo(filePath) {
       duration: 0,
       width: 0,
       height: 0,
+      rawWidth: 0,
+      rawHeight: 0,
+      rotation: 0,
       videoCodec: 'unknown',
+      videoProfile: '',
+      videoTimeBase: '',
+      sar: '1:1',
+      fpsRational: '',
       audioCodec: 'none',
       audioSampleRate: 0,
       audioChannels: 0,
+      audioChannelLayout: '',
+      audioTimeBase: '',
       fps: 30,
       pixFmt: 'yuv420p',
       hasAudio: false,
-      fileSize: stat.size
+      fileSize: stat.size,
+      isValid: false,
+      probeError: err.message
     };
   }
 }
@@ -151,69 +214,175 @@ function normalizePixFmt(pixFmt) {
   return p;
 }
 
+function normalizeFps(fps) {
+  const num = Number(fps);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return num;
+}
+
+/**
+ * Selects a common even output resolution for Mode B smart transcoding.
+ * Preserves high-definition detail (e.g. 1918x990 + 1906x986 -> 1918x990) instead of downscaling to 720p.
+ */
+export function selectCommonResolution(probedList) {
+  const valid = (probedList || []).filter((p) => p && p.width > 0 && p.height > 0);
+  if (valid.length === 0) {
+    return { width: 1280, height: 720, allSameDimensions: false };
+  }
+
+  const first = valid[0];
+  const allSameDimensions = valid.every((p) => p.width === first.width && p.height === first.height);
+  if (allSameDimensions) {
+    return {
+      width: Math.max(2, Math.floor(first.width / 2) * 2),
+      height: Math.max(2, Math.floor(first.height / 2) * 2),
+      allSameDimensions: true
+    };
+  }
+
+  // Pick the dominant (highest pixel-area) stream resolution, capped at 4K (3840x2160)
+  let best = valid[0];
+  let bestArea = best.width * best.height;
+  for (let i = 1; i < valid.length; i++) {
+    const area = valid[i].width * valid[i].height;
+    if (area > bestArea) {
+      best = valid[i];
+      bestArea = area;
+    }
+  }
+
+  const targetW = Math.min(best.width, 3840);
+  const targetH = Math.min(best.height, 2160);
+  return {
+    width: Math.max(2, Math.floor(targetW / 2) * 2),
+    height: Math.max(2, Math.floor(targetH / 2) * 2),
+    allSameDimensions: false
+  };
+}
+
+/**
+ * Selects the frame rate strategy for Mode B smart transcoding.
+ * Preserves original frame rates whenever compatible; never forces 30 FPS unnecessarily.
+ */
+export function selectCommonFrameRate(probedList) {
+  const validFps = (probedList || [])
+    .map((p) => normalizeFps(p?.fps))
+    .filter((f) => f > 0 && f <= 240);
+
+  if (validFps.length === 0) {
+    return { fps: null, needsFpsFilter: false };
+  }
+
+  const first = validFps[0];
+  const allCompatible = validFps.every((f) => Math.abs(f - first) <= 0.5);
+  if (allCompatible) {
+    return { fps: first, needsFpsFilter: false };
+  }
+
+  const highest = Math.max(...validFps);
+  return {
+    fps: Math.min(60, Math.round(highest * 1000) / 1000),
+    needsFpsFilter: true
+  };
+}
+
 /**
  * Checks whether all parts in a series have compatible stream parameters
  * so we can use lossless fast concat copy (-c copy).
- * Returns { compatible: boolean, videoCompatible: boolean, audioCompatible: boolean, reason?: string }.
+ * Inspects codec, resolution, frame rate, pixel format, time base, audio codec, sample rate, channels & layout.
  */
 export function checkConcatCompatibility(probedList) {
-  if (probedList.length <= 1) {
-    return { compatible: true, videoCompatible: true, audioCompatible: true };
+  if (!probedList || probedList.length <= 1) {
+    return {
+      compatible: true,
+      videoCompatible: true,
+      fpsCompatible: true,
+      timeBaseCompatible: true,
+      audioCompatible: true
+    };
   }
 
   const first = probedList[0];
   const firstVCodec = normalizeVideoCodec(first.videoCodec);
   const firstACodec = normalizeAudioCodec(first.audioCodec);
   const firstPix = normalizePixFmt(first.pixFmt);
+  const firstFps = normalizeFps(first.fps);
 
-  let videoCompatible = true;
+  let videoCompatible = firstVCodec !== 'unknown';
+  let fpsCompatible = true;
+  let timeBaseCompatible = true;
   let audioCompatible = true;
-  let reason = '';
+  const reasons = [];
+
+  if (!videoCompatible) {
+    reasons.push(`Unknown or unreadable video codec in part 1 (${first.videoCodec})`);
+  }
 
   for (let i = 1; i < probedList.length; i++) {
     const cur = probedList[i];
     const curVCodec = normalizeVideoCodec(cur.videoCodec);
     const curACodec = normalizeAudioCodec(cur.audioCodec);
     const curPix = normalizePixFmt(cur.pixFmt);
+    const curFps = normalizeFps(cur.fps);
 
     if (curVCodec !== firstVCodec || curVCodec === 'unknown') {
       videoCompatible = false;
-      if (!reason) reason = `Video codec mismatch across parts (${first.videoCodec} vs ${cur.videoCodec})`;
-      break;
+      reasons.push(`Video codec mismatch across parts (${first.videoCodec} vs ${cur.videoCodec})`);
     }
     if (cur.width !== first.width || cur.height !== first.height) {
       videoCompatible = false;
-      if (!reason) reason = `Resolution mismatch across parts (${first.width}x${first.height} vs ${cur.width}x${cur.height})`;
-      break;
+      reasons.push(`Resolution mismatch across parts (${first.width}x${first.height} vs ${cur.width}x${cur.height})`);
+    }
+    if ((cur.rotation || 0) !== (first.rotation || 0)) {
+      videoCompatible = false;
+      reasons.push(`Video orientation/rotation mismatch across parts (${first.rotation || 0}° vs ${cur.rotation || 0}°)`);
     }
     if (curPix !== firstPix) {
       videoCompatible = false;
-      if (!reason) reason = `Pixel format mismatch across parts (${first.pixFmt} vs ${cur.pixFmt})`;
-      break;
+      reasons.push(`Pixel format mismatch across parts (${first.pixFmt} vs ${cur.pixFmt})`);
     }
+    if (firstFps > 0 && curFps > 0 && Math.abs(curFps - firstFps) > 0.5) {
+      videoCompatible = false;
+      fpsCompatible = false;
+      reasons.push(`Frame rate mismatch across parts (${firstFps}fps vs ${curFps}fps)`);
+    }
+    if (first.videoTimeBase && cur.videoTimeBase && first.videoTimeBase !== cur.videoTimeBase) {
+      timeBaseCompatible = false;
+      reasons.push(`Time base mismatch (${first.videoTimeBase} vs ${cur.videoTimeBase})`);
+    }
+
     if (cur.hasAudio !== first.hasAudio) {
       audioCompatible = false;
-      if (!reason) reason = 'Audio stream layout difference (some clips have audio, others are silent)';
+      reasons.push('Audio stream layout difference (some clips have audio, others are silent)');
     } else if (first.hasAudio) {
       if (curACodec !== firstACodec) {
         audioCompatible = false;
-        if (!reason) reason = `Audio codec mismatch across parts (${first.audioCodec} vs ${cur.audioCodec})`;
+        reasons.push(`Audio codec mismatch across parts (${first.audioCodec} vs ${cur.audioCodec})`);
       } else if (first.audioSampleRate && cur.audioSampleRate && first.audioSampleRate !== cur.audioSampleRate) {
         audioCompatible = false;
-        if (!reason) reason = `Audio sample rate mismatch (${first.audioSampleRate}Hz vs ${cur.audioSampleRate}Hz)`;
+        reasons.push(`Audio sample rate mismatch (${first.audioSampleRate}Hz vs ${cur.audioSampleRate}Hz)`);
       } else if (first.audioChannels && cur.audioChannels && first.audioChannels !== cur.audioChannels) {
         audioCompatible = false;
-        if (!reason) reason = `Audio channel mismatch (${first.audioChannels}ch vs ${cur.audioChannels}ch)`;
+        reasons.push(`Audio channel mismatch (${first.audioChannels}ch vs ${cur.audioChannels}ch)`);
+      } else if (
+        first.audioChannelLayout &&
+        cur.audioChannelLayout &&
+        first.audioChannelLayout !== cur.audioChannelLayout
+      ) {
+        audioCompatible = false;
+        reasons.push(`Audio channel layout mismatch (${first.audioChannelLayout} vs ${cur.audioChannelLayout})`);
       }
     }
   }
 
-  const compatible = videoCompatible && audioCompatible;
+  const compatible = videoCompatible && fpsCompatible && timeBaseCompatible && audioCompatible;
   return {
     compatible,
     videoCompatible,
+    fpsCompatible,
+    timeBaseCompatible,
     audioCompatible,
-    reason: compatible ? undefined : reason
+    reason: compatible ? undefined : reasons[0]
   };
 }
 
@@ -239,11 +408,16 @@ function parseTimeInSeconds(timeStr) {
 }
 
 /**
- * Verifies that the merged output file exists, is non-empty, and has a playable video stream.
- * @param {string} outputPath 
+ * Verifies that the merged output file exists, is non-empty, has valid resolution/duration,
+ * and contains expected video/audio streams.
+ * @param {string} outputPath
+ * @param {Object} [options]
+ * @param {boolean} [options.expectAudio]
+ * @param {number} [options.expectedWidth]
+ * @param {number} [options.expectedHeight]
  * @returns {Promise<{ probed: Object, fileSize: number }>}
  */
-export async function verifyOutputFile(outputPath) {
+export async function verifyOutputFile(outputPath, options = {}) {
   if (!fs.existsSync(outputPath)) {
     throw new Error('Merged output file was not created on disk.');
   }
@@ -252,11 +426,24 @@ export async function verifyOutputFile(outputPath) {
     throw new Error('Merged output file is 0 bytes (empty).');
   }
   const probed = await probeVideo(outputPath);
-  if (!probed.videoCodec || probed.videoCodec === 'unknown') {
-    throw new Error('Merged output file has no valid video stream.');
+  if (probed.probeError || !probed.videoCodec || probed.videoCodec === 'unknown') {
+    throw new Error('Merged output file has no valid playable video stream.');
+  }
+  if (!probed.width || !probed.height) {
+    throw new Error('Merged output file has invalid resolution dimensions.');
   }
   if (probed.duration <= 0) {
     throw new Error('Merged output file duration is 0 seconds.');
+  }
+  if (options.expectedWidth && options.expectedHeight) {
+    if (probed.width !== options.expectedWidth || probed.height !== options.expectedHeight) {
+      throw new Error(
+        `Merged output resolution mismatch: expected ${options.expectedWidth}x${options.expectedHeight}, got ${probed.width}x${probed.height}.`
+      );
+    }
+  }
+  if (options.expectAudio === true && !probed.hasAudio) {
+    throw new Error('Merged output file is missing the expected audio stream.');
   }
   return { probed, fileSize: stat.size };
 }
@@ -277,14 +464,14 @@ export async function detectBestEncoder() {
     return cachedEncoder;
   }
 
-  // Candidate encoders to test in order of speed priority
+  // Candidate encoders to test in order of speed + quality priority
   const candidates = [
-    { name: 'h264_nvenc', testArgs: ['-c:v', 'h264_nvenc', '-preset', 'p1', '-b:v', '3000k'], isHardware: true },
-    { name: 'h264_qsv', testArgs: ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-b:v', '3000k'], isHardware: true },
-    { name: 'h264_amf', testArgs: ['-c:v', 'h264_amf', '-b:v', '3000k'], isHardware: true },
-    { name: 'h264_videotoolbox', testArgs: ['-c:v', 'h264_videotoolbox', '-b:v', '3000k'], isHardware: true },
-    { name: 'h264_mf', testArgs: ['-c:v', 'h264_mf', '-b:v', '3000k'], isHardware: true },
-    { name: 'libx264', testArgs: ['-c:v', 'libx264', '-preset', 'ultrafast'], isHardware: false }
+    { name: 'h264_nvenc', testArgs: ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '19', '-b:v', '0'], isHardware: true },
+    { name: 'h264_qsv', testArgs: ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '20'], isHardware: true },
+    { name: 'h264_amf', testArgs: ['-c:v', 'h264_amf', '-rc', 'cqp', '-qp_i', '18', '-qp_p', '20'], isHardware: true },
+    { name: 'h264_videotoolbox', testArgs: ['-c:v', 'h264_videotoolbox', '-q:v', '75'], isHardware: true },
+    { name: 'h264_mf', testArgs: ['-c:v', 'h264_mf', '-b:v', '5000k'], isHardware: true },
+    { name: 'libx264', testArgs: ['-c:v', 'libx264', '-preset', config.ffmpegPreset || 'veryfast', '-crf', String(config.ffmpegCrf || 18)], isHardware: false }
   ];
 
   for (const cand of candidates) {
@@ -309,30 +496,31 @@ export async function detectBestEncoder() {
 }
 
 /**
- * Returns optimal encoder command-line parameters for the selected encoder.
+ * Returns optimal high-quality + high-speed encoder command-line parameters.
  */
 function getEncoderFlags(encoderName) {
+  const crf = String(config.ffmpegCrf || 18);
+  const preset = config.ffmpegPreset || 'veryfast';
+
   switch (encoderName) {
     case 'h264_nvenc':
-      return ['-c:v', 'h264_nvenc', '-preset', 'p1', '-tune', 'ull', '-rc', 'vbr', '-cq', '24', '-pix_fmt', 'yuv420p'];
+      return ['-c:v', 'h264_nvenc', '-preset', 'p4', '-tune', 'hq', '-rc', 'vbr', '-cq', '19', '-b:v', '0', '-pix_fmt', 'yuv420p'];
     case 'h264_qsv':
-      return ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-b:v', '3000k'];
+      return ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '20', '-pix_fmt', 'yuv420p'];
     case 'h264_amf':
-      return ['-c:v', 'h264_amf', '-usage', 'ultralowlatency', '-quality', 'speed', '-pix_fmt', 'yuv420p'];
+      return ['-c:v', 'h264_amf', '-usage', 'transcoding', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', '18', '-qp_p', '20', '-pix_fmt', 'yuv420p'];
     case 'h264_videotoolbox':
-      return ['-c:v', 'h264_videotoolbox', '-b:v', '3000k', '-pix_fmt', 'yuv420p'];
+      return ['-c:v', 'h264_videotoolbox', '-q:v', '75', '-pix_fmt', 'yuv420p'];
     case 'h264_mf':
-      return ['-c:v', 'h264_mf', '-b:v', '3000k', '-pix_fmt', 'yuv420p'];
+      return ['-c:v', 'h264_mf', '-b:v', '6000k', '-pix_fmt', 'yuv420p'];
     case 'libx264':
     default:
       return [
         '-c:v', 'libx264',
-        '-preset', config.ffmpegPreset || 'ultrafast',
-        '-tune', 'fastdecode',
-        '-crf', '24',
+        '-preset', preset,
+        '-crf', crf,
         '-pix_fmt', 'yuv420p',
-        '-threads', '0',
-        '-x264opts', 'no-mbtree:me=dia:subme=1:ref=1:rc-lookahead=0'
+        '-threads', '0'
       ];
   }
 }
@@ -357,17 +545,35 @@ export async function mergeVideoSeries({ files, outputPath, tempDir, onProgress,
     throw new Error('No input files provided for merge.');
   }
 
-  // 1. Probe all files in parallel for maximum startup speed
-  if (onProgress) onProgress(5, 'Analyzing video streams');
+  // 1. Probe all files once in parallel (avoid duplicate FFprobe calls)
+  if (onProgress) onProgress(5, 'Analyzing videos');
   const probedList = await Promise.all(files.map((f) => probeVideo(f.filePath)));
-  let totalDuration = probedList.reduce((acc, p) => acc + (p.duration || 0), 0);
+
+  // Fast-fail on corrupted or unreadable input files
+  for (let i = 0; i < probedList.length; i++) {
+    const p = probedList[i];
+    const fileName = path.basename(files[i].filePath || `part_${i + 1}`);
+    if (p.probeError || !p.videoCodec || p.videoCodec === 'unknown' || p.width <= 0 || p.height <= 0 || p.duration <= 0) {
+      throw new Error(
+        `Input video "${fileName}" is corrupted, unreadable, or lacks a valid video stream.${p.probeError ? ` (${p.probeError})` : ''}`
+      );
+    }
+  }
+
+  const totalDuration = probedList.reduce((acc, p) => acc + (p.duration || 0), 0);
+  const anyHasAudio = probedList.some((p) => p.hasAudio);
 
   // Single file handling: instantaneous file copy
   if (files.length === 1) {
-    if (onProgress) onProgress(50, 'Finalizing single-video series');
+    if (onProgress) onProgress(50, 'Direct merge in progress');
     await fs.promises.copyFile(files[0].filePath, outputPath);
-    const verified = await verifyOutputFile(outputPath);
-    if (onProgress) onProgress(100, 'Completed');
+    if (onProgress) onProgress(96, 'Validating output');
+    const verified = await verifyOutputFile(outputPath, {
+      expectAudio: anyHasAudio,
+      expectedWidth: probedList[0].width,
+      expectedHeight: probedList[0].height
+    });
+    if (onProgress) onProgress(100, 'Merge completed');
     return {
       isTranscoded: false,
       duration: verified.probed.duration || probedList[0].duration,
@@ -376,8 +582,12 @@ export async function mergeVideoSeries({ files, outputPath, tempDir, onProgress,
   }
 
   const compatResult = checkConcatCompatibility(probedList);
+  const firstCodec = normalizeVideoCodec(probedList[0].videoCodec);
+  const hasRotationMetadata = probedList.some((p) => (p.rotation || 0) !== 0);
+  // MPEG-TS remux strips MP4 displaymatrix rotation metadata, so skip TS remux for rotated vertical clips
+  const supportsTsRemux = (firstCodec === 'h264' || firstCodec === 'hevc') && !hasRotationMetadata;
 
-  // TIER 1: Direct Concat Demuxer with Stream Copy (-c copy) — 1 to 2 seconds
+  // MODE A - TIER 1: Direct Concat Demuxer with Stream Copy (-c copy)
   if (compatResult.compatible) {
     try {
       return await executeFastConcat({
@@ -385,65 +595,77 @@ export async function mergeVideoSeries({ files, outputPath, tempDir, onProgress,
         outputPath,
         tempDir,
         totalDuration,
+        expectAudio: anyHasAudio,
+        expectedWidth: probedList[0].width,
+        expectedHeight: probedList[0].height,
         onProgress,
         abortSignal
       });
     } catch (fastErr) {
-      console.warn(`[Fast Concat Warning] Direct stream copy demuxer failed (${fastErr.message}). Attempting Tier 2 Lossless MPEG-TS remux...`);
+      if (abortSignal?.aborted) throw fastErr;
+      console.warn(`[Fast Concat Warning] Direct stream copy demuxer failed (${fastErr.message}).`);
       try {
         if (fs.existsSync(outputPath)) await fs.promises.unlink(outputPath);
       } catch (_) {}
-
-      // TIER 2: Lossless MPEG-TS Remux & Concat — 2 to 3 seconds
-      try {
-        return await executeTsLosslessConcat({
-          files,
-          probedList,
-          outputPath,
-          tempDir,
-          totalDuration,
-          onProgress,
-          abortSignal
-        });
-      } catch (tsErr) {
-        console.warn(`[TS Concat Warning] TS stream copy failed (${tsErr.message}). Falling back to next tier...`);
-        try {
-          if (fs.existsSync(outputPath)) await fs.promises.unlink(outputPath);
-        } catch (_) {}
-      }
     }
   }
 
-  // TIER 3: Hybrid Fast Path (Video Copy -c:v copy + Fast Audio Normalization) — 2 to 4 seconds
-  // Triggers when video codec & dimensions match, but audio has different sample rates or silence
-  if (compatResult.videoCompatible) {
+  // MODE A - TIER 2: Lossless MPEG-TS Remux & Concat (-c copy)
+  // Handles H.264/HEVC streams with matching resolution/FPS/audio when time base differs or MP4 demuxer failed
+  if (compatResult.videoCompatible && compatResult.fpsCompatible && compatResult.audioCompatible && supportsTsRemux) {
     try {
-      if (onProgress) onProgress(15, 'Applying instant video stream copy with fast audio normalization');
+      return await executeTsLosslessConcat({
+        files,
+        probedList,
+        outputPath,
+        tempDir,
+        totalDuration,
+        expectAudio: anyHasAudio,
+        onProgress,
+        abortSignal
+      });
+    } catch (tsErr) {
+      if (abortSignal?.aborted) throw tsErr;
+      console.warn(`[TS Concat Warning] TS stream copy failed (${tsErr.message}). Falling back to next tier...`);
+      try {
+        if (fs.existsSync(outputPath)) await fs.promises.unlink(outputPath);
+      } catch (_) {}
+    }
+  }
+
+  // TIER 3: Hybrid Fast Path (100% Video Stream Copy -c:v copy + Audio Normalization Only)
+  // Triggers when video codec, resolution, pixel format, and FPS match, and ONLY audio parameters differ
+  if (compatResult.videoCompatible && compatResult.fpsCompatible && anyHasAudio) {
+    try {
+      if (onProgress) onProgress(15, 'Direct merge in progress (stream-copying video, normalizing audio)');
       return await executeHybridConcat({
         files,
         probedList,
         outputPath,
         tempDir,
         totalDuration,
+        supportsTsRemux,
+        timeBaseCompatible: compatResult.timeBaseCompatible,
         onProgress,
         abortSignal
       });
     } catch (hybridErr) {
-      console.warn(`[Hybrid Concat Warning] Hybrid copy failed (${hybridErr.message}). Falling back to ultra-speed transcode...`);
+      if (abortSignal?.aborted) throw hybridErr;
+      console.warn(`[Hybrid Concat Warning] Hybrid copy failed (${hybridErr.message}). Falling back to smart transcoding...`);
       try {
         if (fs.existsSync(outputPath)) await fs.promises.unlink(outputPath);
       } catch (_) {}
     }
   }
 
-  // TIER 4: High-Speed Transcoding (Only when video resolutions or codecs genuinely differ)
-  if (onProgress) onProgress(15, 'Normalizing video streams (Ultra-Speed Transcode)');
+  // MODE B: Smart Transcoding (Fallback when resolutions, codecs, or frame rates differ)
+  if (onProgress) onProgress(15, 'Smart transcoding in progress');
   return await executeTranscodeConcat({
     files,
     probedList,
     outputPath,
     totalDuration,
-    transcodeReason: compatResult.reason || 'Streams require resolution/codec normalization',
+    transcodeReason: compatResult.reason || 'Streams require resolution/codec/fps normalization',
     onProgress,
     abortSignal
   });
@@ -451,16 +673,17 @@ export async function mergeVideoSeries({ files, outputPath, tempDir, onProgress,
 
 /**
  * Tier 2: Lossless MPEG-TS Stream Copy Concat.
- * Remuxes inputs into lightweight temporary .ts files without re-encoding video frames,
- * then concatenates the transport streams losslessly.
+ * Remuxes H.264/HEVC inputs into lightweight temporary .ts files without re-encoding video frames,
+ * unifying time bases cleanly and concatenating losslessly.
  */
-async function executeTsLosslessConcat({ files, probedList, outputPath, tempDir, totalDuration, onProgress, abortSignal }) {
-  if (onProgress) onProgress(20, 'Remuxing streams into lossless TS containers');
+async function executeTsLosslessConcat({ files, probedList, outputPath, tempDir, totalDuration, expectAudio, onProgress, abortSignal }) {
+  if (onProgress) onProgress(20, 'Direct merge in progress');
 
   const tsFiles = [];
   const runId = `${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const firstCodec = normalizeVideoCodec(probedList[0]?.videoCodec);
   const bsfV = firstCodec === 'hevc' ? 'hevc_mp4toannexb' : 'h264_mp4toannexb';
+  const hasAacAudio = expectAudio && normalizeAudioCodec(probedList[0]?.audioCodec) === 'aac';
 
   try {
     for (let i = 0; i < files.length; i++) {
@@ -480,18 +703,18 @@ async function executeTsLosslessConcat({ files, probedList, outputPath, tempDir,
       await execAsync(config.ffmpegPath, remuxArgs, { abortSignal });
       if (onProgress) {
         const pct = Math.round(20 + ((i + 1) / files.length) * 35);
-        onProgress(pct, `Prepared lossless stream ${i + 1}/${files.length}`);
+        onProgress(pct, `Direct merge in progress (stream ${i + 1}/${files.length})`);
       }
     }
 
-    if (onProgress) onProgress(60, 'Concatenating lossless transport streams');
+    if (onProgress) onProgress(60, 'Direct merge in progress');
 
     const concatInput = `concat:${tsFiles.map((f) => f.replace(/\\/g, '/')).join('|')}`;
     const mergeArgs = [
       '-y',
       '-i', concatInput,
       '-c', 'copy',
-      '-bsf:a', 'aac_adtstoasc',
+      ...(hasAacAudio ? ['-bsf:a', 'aac_adtstoasc'] : []),
       '-fflags', '+genpts',
       '-avoid_negative_ts', 'make_zero',
       '-movflags', '+faststart',
@@ -500,8 +723,13 @@ async function executeTsLosslessConcat({ files, probedList, outputPath, tempDir,
 
     await execAsync(config.ffmpegPath, mergeArgs, { abortSignal });
 
-    const verified = await verifyOutputFile(outputPath);
-    if (onProgress) onProgress(100, 'Completed (Lossless TS Copy)');
+    if (onProgress) onProgress(96, 'Validating output');
+    const verified = await verifyOutputFile(outputPath, {
+      expectAudio,
+      expectedWidth: probedList[0]?.width,
+      expectedHeight: probedList[0]?.height
+    });
+    if (onProgress) onProgress(100, 'Merge completed');
 
     return {
       isTranscoded: false,
@@ -519,12 +747,29 @@ async function executeTsLosslessConcat({ files, probedList, outputPath, tempDir,
 
 /**
  * Tier 3: Hybrid Fast Path.
- * When video streams are identical in codec & dimensions, but audio differs (sample rate, channels, or silent):
- * Normalizes ONLY the tiny audio track into temporary clips with -c:v copy (takes < 1 second),
+ * When video streams are identical in codec, dimensions, pixel format & FPS, but audio differs (sample rate, channels, codec, or silence):
+ * Normalizes ONLY the audio track into temporary clips with -c:v copy (0% video quality loss),
  * then stream-copies the entire batch together losslessly!
  */
-async function executeHybridConcat({ files, probedList, outputPath, tempDir, totalDuration, onProgress, abortSignal }) {
-  if (onProgress) onProgress(15, 'Normalizing audio tracks while keeping 100% video stream copy');
+async function executeHybridConcat({
+  files,
+  probedList,
+  outputPath,
+  tempDir,
+  totalDuration,
+  supportsTsRemux = true,
+  timeBaseCompatible = true,
+  onProgress,
+  abortSignal
+}) {
+  if (onProgress) onProgress(15, 'Direct merge in progress (normalizing audio with lossless video copy)');
+
+  const firstAudio = probedList.find((p) => p.hasAudio);
+  const targetSampleRate = (firstAudio?.audioSampleRate && [44100, 48000].includes(firstAudio.audioSampleRate))
+    ? firstAudio.audioSampleRate
+    : 48000;
+  const targetChannels = firstAudio?.audioChannels === 1 && probedList.every((p) => !p.hasAudio || p.audioChannels === 1) ? 1 : 2;
+  const targetLayout = targetChannels === 1 ? 'mono' : 'stereo';
 
   const normalizedFiles = [];
   const tempFilesToClean = [];
@@ -534,7 +779,11 @@ async function executeHybridConcat({ files, probedList, outputPath, tempDir, tot
     for (let i = 0; i < files.length; i++) {
       if (abortSignal?.aborted) throw new Error('Merge cancelled by user.');
       const p = probedList[i];
-      const needsAudioFix = !p.hasAudio || p.audioSampleRate !== 48000 || p.audioChannels !== 2 || normalizeAudioCodec(p.audioCodec) !== 'aac';
+      const needsAudioFix =
+        !p.hasAudio ||
+        p.audioSampleRate !== targetSampleRate ||
+        p.audioChannels !== targetChannels ||
+        normalizeAudioCodec(p.audioCodec) !== 'aac';
 
       if (!needsAudioFix) {
         normalizedFiles.push(files[i]);
@@ -549,9 +798,9 @@ async function executeHybridConcat({ files, probedList, outputPath, tempDir, tot
             '-i', files[i].filePath,
             '-c:v', 'copy',
             '-c:a', 'aac',
-            '-ar', '48000',
-            '-ac', '2',
-            '-b:a', '128k',
+            '-ar', String(targetSampleRate),
+            '-ac', String(targetChannels),
+            '-b:a', '192k',
             '-movflags', '+faststart',
             normPath
           ];
@@ -561,10 +810,10 @@ async function executeHybridConcat({ files, probedList, outputPath, tempDir, tot
             '-y',
             '-i', files[i].filePath,
             '-f', 'lavfi',
-            '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
+            '-i', `anullsrc=channel_layout=${targetLayout}:sample_rate=${targetSampleRate}`,
             '-c:v', 'copy',
             '-c:a', 'aac',
-            '-b:a', '128k',
+            '-b:a', '192k',
             '-t', dur.toString(),
             '-shortest',
             '-movflags', '+faststart',
@@ -578,8 +827,28 @@ async function executeHybridConcat({ files, probedList, outputPath, tempDir, tot
 
       if (onProgress) {
         const pct = Math.round(15 + ((i + 1) / files.length) * 20);
-        onProgress(pct, `Normalized audio track ${i + 1}/${files.length}`);
+        onProgress(pct, `Direct merge in progress (audio normalized ${i + 1}/${files.length})`);
       }
+    }
+
+    if (!timeBaseCompatible && supportsTsRemux) {
+      const normalizedProbes = probedList.map((p) => ({
+        ...p,
+        hasAudio: true,
+        audioCodec: 'aac',
+        audioSampleRate: targetSampleRate,
+        audioChannels: targetChannels
+      }));
+      return await executeTsLosslessConcat({
+        files: normalizedFiles,
+        probedList: normalizedProbes,
+        outputPath,
+        tempDir,
+        totalDuration,
+        expectAudio: true,
+        onProgress,
+        abortSignal
+      });
     }
 
     return await executeFastConcat({
@@ -587,6 +856,9 @@ async function executeHybridConcat({ files, probedList, outputPath, tempDir, tot
       outputPath,
       tempDir,
       totalDuration,
+      expectAudio: true,
+      expectedWidth: probedList[0]?.width,
+      expectedHeight: probedList[0]?.height,
       onProgress,
       abortSignal
     });
@@ -602,15 +874,23 @@ async function executeHybridConcat({ files, probedList, outputPath, tempDir, tot
 /**
  * Fast path: Concat Demuxer with Stream Copy (-c copy)
  */
-async function executeFastConcat({ files, outputPath, tempDir, totalDuration, onProgress, abortSignal }) {
-  if (onProgress) onProgress(15, 'Preparing stream-copy manifest');
+async function executeFastConcat({
+  files,
+  outputPath,
+  tempDir,
+  totalDuration,
+  expectAudio = false,
+  expectedWidth = 0,
+  expectedHeight = 0,
+  onProgress,
+  abortSignal
+}) {
+  if (onProgress) onProgress(15, 'Direct merge in progress');
 
   // Create manifest file with safe escaped paths
   const manifestPath = path.join(tempDir, `manifest_${Date.now()}_${Math.random().toString(36).substring(2, 9)}.txt`);
   const manifestLines = files.map(f => {
-    // Replace backslashes with forward slashes for FFmpeg manifest compatibility
     const normalized = f.filePath.replace(/\\/g, '/');
-    // Escape single quotes: ' -> '\''
     const escaped = normalized.replace(/'/g, "'\\''");
     return `file '${escaped}'`;
   });
@@ -618,7 +898,7 @@ async function executeFastConcat({ files, outputPath, tempDir, totalDuration, on
   await fs.promises.writeFile(manifestPath, manifestLines.join('\n'), 'utf8');
 
   try {
-    if (onProgress) onProgress(25, 'Merging streams (Lossless Stream Copy)');
+    if (onProgress) onProgress(25, 'Direct merge in progress');
 
     const args = [
       '-y',
@@ -640,12 +920,17 @@ async function executeFastConcat({ files, outputPath, tempDir, totalDuration, on
       abortSignal,
       baseProgress: 25,
       maxProgress: 95,
-      stageName: 'Merging streams (Lossless Stream Copy)'
+      stageName: 'Direct merge in progress'
     });
 
     // Verify output integrity
-    const verified = await verifyOutputFile(outputPath);
-    if (onProgress) onProgress(100, 'Completed');
+    if (onProgress) onProgress(96, 'Validating output');
+    const verified = await verifyOutputFile(outputPath, {
+      expectAudio,
+      expectedWidth,
+      expectedHeight
+    });
+    if (onProgress) onProgress(100, 'Merge completed');
 
     return {
       isTranscoded: false,
@@ -663,42 +948,23 @@ async function executeFastConcat({ files, outputPath, tempDir, totalDuration, on
 }
 
 /**
- * Compatibility path: Normalizes disparate video & audio formats and merges cleanly at maximum speed.
+ * Mode B: Smart Transcoding fallback.
+ * Normalizes disparate resolutions (preserving aspect ratio with even padding),
+ * frame rates (only when mismatched), codecs, pixel formats, and audio streams
+ * using single-pass filter_complex with CRF 18 / veryfast (or hardware acceleration).
  */
 async function executeTranscodeConcat({ files, probedList, outputPath, totalDuration, transcodeReason, onProgress, abortSignal }) {
-  if (onProgress) onProgress(15, 'Normalizing audio/video streams (High-Speed Transcode)');
+  if (onProgress) onProgress(15, 'Smart transcoding in progress');
 
-  // Determine standard target resolution (max width and height or 1280x720)
-  let allSameDimensions = true;
-  const first = probedList[0] || {};
-  let maxWidth = 0;
-  let maxHeight = 0;
+  const { width: targetWidth, height: targetHeight, allSameDimensions } = selectCommonResolution(probedList);
+  const fpsSelection = selectCommonFrameRate(probedList);
+  const anyHasAudio = probedList.some((p) => p.hasAudio);
 
-  for (const p of probedList) {
-    if (p.width > maxWidth) maxWidth = p.width;
-    if (p.height > maxHeight) maxHeight = p.height;
-    if (p.width !== first.width || p.height !== first.height) {
-      allSameDimensions = false;
-    }
-  }
+  // Pick optimal sample rate (keep 44100 if all audio parts already use 44100, otherwise 48000)
+  const audioRates = probedList.filter((p) => p.hasAudio && p.audioSampleRate > 0).map((p) => p.audioSampleRate);
+  const targetSampleRate = (audioRates.length > 0 && audioRates.every((r) => r === 44100)) ? 44100 : 48000;
 
-  let targetWidth;
-  let targetHeight;
-
-  if (allSameDimensions && first.width > 0 && first.height > 0) {
-    targetWidth = first.width;
-    targetHeight = first.height;
-  } else {
-    // Avoid slow 1080p/4k upscaling on low-resource CPU: cap target at 1280x720 max
-    targetWidth = Math.min(maxWidth || 1280, 1280);
-    targetHeight = Math.min(maxHeight || 720, 720);
-  }
-
-  // Ensure target dimensions are positive even numbers (multiples of 2)
-  targetWidth = Math.max(2, Math.floor(targetWidth / 2) * 2);
-  targetHeight = Math.max(2, Math.floor(targetHeight / 2) * 2);
-
-  // Build inputs and filter_complex
+  // Build inputs and filter_complex in a single encoding pass (zero intermediate video files)
   const baseInputArgs = ['-y', '-threads', '0'];
   for (const f of files) {
     baseInputArgs.push('-i', f.filePath);
@@ -709,45 +975,59 @@ async function executeTranscodeConcat({ files, probedList, outputPath, totalDura
 
   for (let i = 0; i < files.length; i++) {
     const p = probedList[i];
+    const videoChain = ['setpts=PTS-STARTPTS'];
 
-    // Scale and pad to target resolution with fast_bilinear
-    // CRITICAL: Ensure x and y in pad filter are strictly even integers (multiples of 2) to prevent yuv420p chroma crashes!
-    if (allSameDimensions && p.width === targetWidth && p.height === targetHeight) {
-      // Dimensions already match target: bypass expensive scaling and padding!
-      filterParts.push(`[${i}:v]setsar=1[v${i}]`);
-    } else {
-      filterParts.push(
-        `[${i}:v]scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=${targetWidth}:${targetHeight}:trunc((ow-iw)/4)*2:trunc((oh-ih)/4)*2:color=black,setsar=1[v${i}]`
+    // Normalize FPS only when inputs have mismatched frame rates; otherwise preserve original FPS
+    if (fpsSelection.needsFpsFilter && fpsSelection.fps) {
+      videoChain.push(`fps=${fpsSelection.fps}:round=near`);
+    }
+
+    // Scale & pad only when resolution differs from common target; preserve aspect ratio without stretching
+    if (!(allSameDimensions && p.width === targetWidth && p.height === targetHeight)) {
+      videoChain.push(
+        `scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=decrease:flags=bicubic`,
+        `pad=${targetWidth}:${targetHeight}:trunc((ow-iw)/4)*2:trunc((oh-ih)/4)*2:color=black`
       );
     }
 
-    // Audio stream normalization:
-    // If input has audio: resample to 44.1kHz stereo with async pts correction
-    // If input has no audio: generate silent audio stream matching video duration
-    if (p.hasAudio) {
-      filterParts.push(`[${i}:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,aresample=async=1:first_pts=0[a${i}]`);
-    } else {
-      const dur = (p.duration && p.duration > 0) ? p.duration : 1;
-      filterParts.push(`anullsrc=channel_layout=stereo:sample_rate=44100,atrim=end=${dur},aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`);
-    }
+    videoChain.push('setsar=1', 'format=yuv420p');
+    filterParts.push(`[${i}:v]${videoChain.join(',')}[v${i}]`);
 
-    concatInputs.push(`[v${i}][a${i}]`);
+    if (anyHasAudio) {
+      if (p.hasAudio) {
+        filterParts.push(
+          `[${i}:a]asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:sample_rates=${targetSampleRate}:channel_layouts=stereo,aresample=async=1:first_pts=0[a${i}]`
+        );
+      } else {
+        const dur = (p.duration && p.duration > 0) ? p.duration : 1;
+        filterParts.push(
+          `anullsrc=channel_layout=stereo:sample_rate=${targetSampleRate},atrim=end=${dur},asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`
+        );
+      }
+      concatInputs.push(`[v${i}][a${i}]`);
+    } else {
+      concatInputs.push(`[v${i}]`);
+    }
   }
 
-  filterParts.push(`${concatInputs.join('')}concat=n=${files.length}:v=1:a=1[outv][outa]`);
+  if (anyHasAudio) {
+    filterParts.push(`${concatInputs.join('')}concat=n=${files.length}:v=1:a=1[outv][outa]`);
+  } else {
+    filterParts.push(`${concatInputs.join('')}concat=n=${files.length}:v=1:a=0[outv]`);
+  }
 
-  // Detect optimal encoder
+  // Detect optimal encoder (hardware NVENC/QSV/AMF/etc. when available, else CPU libx264)
   const selectedEncoder = await detectBestEncoder();
   const encoderFlags = getEncoderFlags(selectedEncoder.name);
+
+  const audioOutputFlags = anyHasAudio ? ['-map', '[outa]', '-c:a', 'aac', '-b:a', '192k'] : [];
 
   const primaryArgs = [
     ...baseInputArgs,
     '-filter_complex', filterParts.join(';'),
     '-map', '[outv]',
-    '-map', '[outa]',
+    ...audioOutputFlags,
     ...encoderFlags,
-    '-c:a', 'aac',
-    '-b:a', '128k',
     '-max_muxing_queue_size', '4096',
     '-movflags', '+faststart',
     outputPath
@@ -762,11 +1042,13 @@ async function executeTranscodeConcat({ files, probedList, outputPath, totalDura
       baseProgress: 15,
       maxProgress: 95,
       stageName: selectedEncoder.isHardware
-        ? `Hardware-Accelerated Transcoding (${selectedEncoder.name})`
-        : 'High-Speed Transcoding (libx264)'
+        ? `Smart transcoding in progress (${selectedEncoder.name})`
+        : 'Smart transcoding in progress'
     });
   } catch (encErr) {
-    // If a hardware encoder failed mid-run, automatically fallback to CPU libx264
+    if (abortSignal?.aborted) throw encErr;
+
+    // If a hardware encoder failed mid-run, automatically fall back to CPU libx264 CRF 18 veryfast
     if (selectedEncoder.name !== 'libx264') {
       console.warn(`[Hardware Encoder Warning] ${selectedEncoder.name} failed (${encErr.message}). Falling back to CPU libx264...`);
       try {
@@ -779,10 +1061,8 @@ async function executeTranscodeConcat({ files, probedList, outputPath, totalDura
         ...baseInputArgs,
         '-filter_complex', filterParts.join(';'),
         '-map', '[outv]',
-        '-map', '[outa]',
+        ...audioOutputFlags,
         ...getEncoderFlags('libx264'),
-        '-c:a', 'aac',
-        '-b:a', '192k',
         '-max_muxing_queue_size', '4096',
         '-movflags', '+faststart',
         outputPath
@@ -795,16 +1075,21 @@ async function executeTranscodeConcat({ files, probedList, outputPath, totalDura
         abortSignal,
         baseProgress: 15,
         maxProgress: 95,
-        stageName: 'CPU Transcoding Fallback (libx264)'
+        stageName: 'Smart transcoding in progress (CPU fallback)'
       });
     } else {
       throw encErr;
     }
   }
 
-  // Verify transcoded output
-  const verified = await verifyOutputFile(outputPath);
-  if (onProgress) onProgress(100, 'Completed');
+  // Verify transcoded output completely
+  if (onProgress) onProgress(96, 'Validating output');
+  const verified = await verifyOutputFile(outputPath, {
+    expectAudio: anyHasAudio,
+    expectedWidth: targetWidth,
+    expectedHeight: targetHeight
+  });
+  if (onProgress) onProgress(100, 'Merge completed');
 
   return {
     isTranscoded: true,
@@ -819,21 +1104,41 @@ async function executeTranscodeConcat({ files, probedList, outputPath, totalDura
  */
 function runFfmpegWithProgress({ args, totalDuration, onProgress, abortSignal, baseProgress = 10, maxProgress = 95, stageName = 'Processing' }) {
   return new Promise((resolve, reject) => {
+    if (abortSignal?.aborted) {
+      return reject(new Error('Merge job was cancelled by user.'));
+    }
+
     const proc = spawn(config.ffmpegPath, args, { windowsHide: true });
     let stderr = '';
+    let settled = false;
+    let lastProgress = -1;
+
+    const cleanup = () => {
+      if (abortSignal && onAbort) {
+        abortSignal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        proc.kill('SIGTERM');
+      } catch (_) {}
+      reject(new Error('Merge job was cancelled by user.'));
+    };
 
     if (abortSignal) {
-      abortSignal.addEventListener('abort', () => {
-        try {
-          proc.kill('SIGTERM');
-        } catch (_) {}
-        reject(new Error('Merge job was cancelled by user.'));
-      });
+      abortSignal.addEventListener('abort', onAbort, { once: true });
     }
 
     proc.stderr.on('data', (chunk) => {
       const text = chunk.toString();
       stderr += text;
+      if (stderr.length > 16000) {
+        stderr = stderr.slice(-8000);
+      }
 
       // Match time=HH:MM:SS.xx
       const timeMatch = text.match(/time=(\d{2}:\d{2}:\d{2}(?:\.\d+)?)/);
@@ -841,17 +1146,24 @@ function runFfmpegWithProgress({ args, totalDuration, onProgress, abortSignal, b
         const curSec = parseTimeInSeconds(timeMatch[1]);
         const ratio = Math.min(1, Math.max(0, curSec / totalDuration));
         const currentProgress = Math.round(baseProgress + ratio * (maxProgress - baseProgress));
-        if (onProgress) {
+        if (onProgress && currentProgress !== lastProgress) {
+          lastProgress = currentProgress;
           onProgress(currentProgress, `${stageName} (${Math.round(ratio * 100)}%)`);
         }
       }
     });
 
     proc.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       reject(new Error(`Failed to spawn FFmpeg: ${err.message}`));
     });
 
     proc.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       if (code === 0) {
         resolve();
       } else {

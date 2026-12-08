@@ -109,10 +109,21 @@ export async function exportStudioVideo({
 
   // Input mapping
   const inputFiles = [];
-  videoClips.forEach(c => inputFiles.push(c.filePath));
-  audioClips.forEach(a => inputFiles.push(a.filePath));
-
-  inputFiles.forEach(f => args.push('-i', f));
+  videoClips.forEach((c) => {
+    const ext = path.extname(c.filePath || '').toLowerCase();
+    const isImage = ['.jpg', '.jpeg', '.png', '.webp', '.bmp'].includes(ext);
+    if (isImage) {
+      const clipDur = Math.max(1, parseFloat(c.duration) || 5);
+      args.push('-loop', '1', '-t', String(clipDur), '-i', c.filePath);
+    } else {
+      args.push('-i', c.filePath);
+    }
+    inputFiles.push(c.filePath);
+  });
+  audioClips.forEach((a) => {
+    args.push('-i', a.filePath);
+    inputFiles.push(a.filePath);
+  });
 
   // Build filter graph
   const filterGraph = [];
@@ -140,7 +151,9 @@ export async function exportStudioVideo({
     // Scale to target dimensions with letterbox/pillarbox padding
     clipFilters.push(`scale=${targetDim.w}:${targetDim.h}:force_original_aspect_ratio=decrease`);
     clipFilters.push(`pad=${targetDim.w}:${targetDim.h}:(ow-iw)/2:(oh-ih)/2:black`);
+    clipFilters.push('setsar=1');
     clipFilters.push(`fps=${targetFps}`);
+    clipFilters.push('format=yuv420p');
 
     const streamTag = `v${idx}`;
     filterGraph.push(`[${idx}:v]${clipFilters.join(',')}[${streamTag}]`);

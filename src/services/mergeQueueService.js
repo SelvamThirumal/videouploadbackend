@@ -200,7 +200,6 @@ class MergeQueueService extends EventEmitter {
         onProgress: async (progressPercent, stage) => {
           job.progress = progressPercent;
           job.stage = stage;
-          // Update DB throttle or periodic
           await MergeJob.updateOne(
             { _id: job._id },
             { $set: { progress: progressPercent, stage } }
@@ -224,7 +223,7 @@ class MergeQueueService extends EventEmitter {
 
       job.status = 'completed';
       job.progress = 100;
-      job.stage = 'Completed';
+      job.stage = 'Merge completed';
       job.completedAt = completedAt;
       job.elapsedSeconds = elapsedSeconds;
       job.completedWithinTarget = completedWithinTarget;
@@ -240,7 +239,7 @@ class MergeQueueService extends EventEmitter {
         seriesId: job.seriesId,
         status: 'completed',
         progress: 100,
-        stage: 'Completed',
+        stage: 'Merge completed',
         isTranscoded: job.isTranscoded,
         transcodeReason: job.transcodeReason,
         elapsedSeconds: job.elapsedSeconds,
@@ -261,7 +260,7 @@ class MergeQueueService extends EventEmitter {
       const isCancelled = abortController.signal.aborted;
       job.status = isCancelled ? 'cancelled' : 'failed';
       job.errorMessage = err.message;
-      job.stage = isCancelled ? 'Cancelled by user' : 'Failed';
+      job.stage = isCancelled ? 'Cancelled by user' : 'Merge failed';
       await job.save();
 
       this.emit('job_updated', {

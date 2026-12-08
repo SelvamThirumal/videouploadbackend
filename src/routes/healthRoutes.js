@@ -23,7 +23,9 @@ router.get('/', async (req, res) => {
       maxBatchSizeGB: Math.round(config.maxBatchSizeMB / 1024),
       maxFilesPerBatch: config.maxFilesPerBatch,
       fileRetentionMinutes: config.fileRetentionMinutes,
-      maxConcurrentMerges: config.maxConcurrentMerges
+      maxConcurrentMerges: config.maxConcurrentMerges,
+      ffmpegReady: Boolean(config.ffmpegPath),
+      ffprobeReady: Boolean(config.ffprobePath)
     },
     storage: {
       configuredMaxBatchMB: config.maxBatchSizeMB,

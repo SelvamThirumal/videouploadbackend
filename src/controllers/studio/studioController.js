@@ -5,7 +5,11 @@ import { config } from '../../config/env.js';
 import { removeAudioNoise } from '../../services/studio/audioNoiseService.js';
 import { mixAudioTracks, extractAudioFromVideo } from '../../services/studio/audioStudioService.js';
 import { exportStudioVideo } from '../../services/studio/videoExportService.js';
-import { registerDownload, scheduleDirectoryCleanup } from '../tools/toolsController.js';
+import {
+  scheduleDirectoryCleanup,
+  registerDownload
+} from '../../services/tools/tempDownloadService.js';
+ 
 
 /**
  * 1. AI Background Noise Remover Endpoint
@@ -218,3 +222,4 @@ export async function handleClearSession(req, res) {
     return res.status(500).json({ error: 'Failed to purge session files.' });
   }
 }
+

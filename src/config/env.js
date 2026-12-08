@@ -1,7 +1,12 @@
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
+import os from 'os';
+import { spawnSync } from 'child_process';
+import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
+
+const require = createRequire(import.meta.url);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,13 +19,22 @@ if (fs.existsSync(envPath)) {
   dotenv.config();
 }
 
-// Helper to auto-locate ffmpeg on Windows if not in PATH
+function canExecuteBinary(binPath) {
+  try {
+    const res = spawnSync(binPath, ['-version'], { stdio: 'ignore', windowsHide: true, timeout: 2000 });
+    return res.status === 0;
+  } catch (_) {
+    return false;
+  }
+}
+
+// Helper to auto-locate ffmpeg/ffprobe on Windows, Linux/Render, or bundled static packages
 function resolveBinary(binaryName) {
-  // If explicitly set in environment
+  // 1. If explicitly set in environment as a valid path
   const envVal = process.env[binaryName.toUpperCase() + '_PATH'];
   if (envVal && fs.existsSync(envVal)) return envVal;
 
-  // Check WinGet default installation folder on Windows
+  // 2. Check WinGet / standard Windows installation folder
   if (process.platform === 'win32') {
     const localAppData = process.env.LOCALAPPDATA || '';
     if (localAppData) {
@@ -45,11 +59,24 @@ function resolveBinary(binaryName) {
     if (fs.existsSync(standardC)) return standardC;
   }
 
-  // Fallback to command name
-  return binaryName;
-}
+  // 3. Check if binary is available on system PATH (e.g., Docker / local install)
+  const candidate = envVal || binaryName;
+  if (canExecuteBinary(candidate)) return candidate;
 
-import os from 'os';
+  // 4. Fallback to bundled ffmpeg-static / ffprobe-static (essential for Render/cloud deployments)
+  try {
+    if (binaryName === 'ffmpeg') {
+      const ffmpegStatic = require('ffmpeg-static');
+      if (ffmpegStatic && fs.existsSync(ffmpegStatic)) return ffmpegStatic;
+    } else if (binaryName === 'ffprobe') {
+      const ffprobeStatic = require('ffprobe-static');
+      if (ffprobeStatic?.path && fs.existsSync(ffprobeStatic.path)) return ffprobeStatic.path;
+    }
+  } catch (_) {}
+
+  // Final fallback
+  return candidate;
+}
 
 function getOptimalConcurrency() {
   if (process.env.MAX_CONCURRENT_MERGES) {
@@ -57,9 +84,9 @@ function getOptimalConcurrency() {
   }
   const cpuCount = os.cpus()?.length || 2;
   const freeMemGB = (os.freemem() || 0) / (1024 * 1024 * 1024);
-  // Keep server responsive without exhausting CPU/RAM:
-  // 1 worker on low spec systems, 2 on quad-core, up to 3-4 on high core systems
-  if (freeMemGB < 2 || cpuCount <= 2) return 1;
+  const totalMemGB = (os.totalmem() || 0) / (1024 * 1024 * 1024);
+  // Keep server responsive without exhausting CPU/RAM (e.g. Render 512MB-2GB containers):
+  if (totalMemGB <= 2.5 || freeMemGB < 2 || cpuCount <= 2) return 1;
   if (cpuCount <= 4) return 2;
   if (cpuCount <= 8) return 3;
   return 4;
@@ -81,7 +108,8 @@ export const config = {
   ffprobePath: resolveBinary('ffprobe'),
   maxConcurrentMerges: getOptimalConcurrency(),
   ffmpegVideoEncoder: process.env.FFMPEG_VIDEO_ENCODER || 'auto',
-  ffmpegPreset: process.env.FFMPEG_PRESET || 'ultrafast',
+  ffmpegPreset: process.env.FFMPEG_PRESET || 'veryfast',
+  ffmpegCrf: parseInt(process.env.FFMPEG_CRF || '18', 10),
   fiveMinuteTargetSeconds: parseInt(process.env.FIVE_MINUTE_TARGET_SECONDS || '300', 10),
   minFreeDiskSpaceMB: parseInt(process.env.MIN_FREE_DISK_SPACE_MB || '500', 10)
 };
